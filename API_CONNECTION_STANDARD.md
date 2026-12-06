@@ -64,6 +64,15 @@ Each of these is a connection test waiting to fail the way §1.1 did.
 
 ---
 
+### 1.3 The second failure: a request body with two owners (2026-12-06)
+
+bank-bot's statement callback (bank-bot → 168pay → RPB `POST /internal/services/book/statement-json/update`) was refused on every pull, and Note 2 kept spinning.
+- bank-bot `a930d8a` (2026-12-03) renamed the request field `acc_id` to `account` in its own struct and its own fixture (`contracts/statement_callback_ok.json`).
+- RPB's handler still required `acc_id` (`BankStatementUpdateMessageJson`, `projects/db_common/src/services/model.rs:177`, read by the handler at `internal/callbacks.rs:155`; fixed by rust-project-backend PR 2104).
+- RPB's own tests stayed green, because its test helpers sent both fields.
+
+**The cause:** this standard named an owner only for **answers** (§4 rule 1 and §5 rule 1 said "answer"). Nobody owned the **request body**, so each side wrote its own copy and nothing compared them. §4 and §5 now give the request body to the service that serves the route (§8 O3).
+
 ## 2. The envelope: one shape for every HTTP answer
 
 Every HTTP answer between services, and from a backend to its apps, is this JSON object:
@@ -105,10 +114,9 @@ This is additive: readers of `message` keep working while readers move to `data.
   - size: a reply is capped at 32 KiB (`:34` `MAX_REPLY_BYTES`). Over the cap, `reply_look` drops optional fields first and marks the reply `truncated:true`; `reply_answer` goes straight to the error `reply_too_large`. Either way, never a cut-off body.
   - per-app filters come from the caller's config inside the request `body`. If one is absent, the documented default applies and the reply is byte-identical to before. If it is malformed, the board answers a named error key and never guesses (`:377` `read_look_min_h`, owner 2026-11-24, ScreenLink#422).
 
-  **bank-bot does not use `mqtt_proto`.** It talks through `rumqttc`, building requests and parsing replies by hand (`src/banks/screenlink/mqtt/client.rs`, `board_orders.rs`). So the two ends can drift, and §5 applies in both directions:
-  - ScreenLink owns the reply fixtures.
-  - bank-bot owns the request fixtures. `docs/design/fixtures/board-program.json` is the first one.
-  - Each side's tests load the other side's fixtures.
+  **bank-bot does not use `mqtt_proto`.** It talks through `rumqttc`, building requests and parsing replies by hand (`src/banks/screenlink/mqtt/client.rs`, `board_orders.rs`). So the two ends can drift, and §5 applies:
+  - The boards serve the ops, so **ScreenLink owns both shapes** (§4 rule 1): the request frame `mqtt_proto` parses (`parse_request`) and the replies it writes. ScreenLink keeps the request and reply fixtures (the one contract for this wire, §5 rule 1), and a test runs them through `mqtt_proto`.
+  - bank-bot is the caller. It keeps copies under `contracts/upstream/ScreenLink/…`, and a test checks every request it builds against ScreenLink's request fixtures. bank-bot's own `docs/design/fixtures/board-program.json` becomes such a copy.
 
   Lifecycle rules (live vs. retained replay) are in bank-bot `docs/design/wd-repair.md` §4.2 step 8. **Do not wrap this frame in the HTTP envelope.**
 - Board HTTP (`/status`, OTA) on the Pi LAN is local diagnostics, not a service contract.
@@ -150,10 +158,13 @@ Rules:
 
 ## 4. Who owns a shape
 
-1. **The service that writes an answer owns its shape.** Readers adapt to it, or ask the writer's lane to change it.
-2. **A shape is cited by the writer's `file:line`**, a fixture (§5) or the writer's design doc. **Never by a ticket comment, a chat message or memory.** A ticket that describes another service's wire must link the writer's code. A reviewer who finds a shape cited from a comment marks it as a "must fix".
+1. **The service that serves a route owns both shapes on it: the request body it accepts and the answers it writes.** In this standard that service is the **writer** of the route. Every service that calls the route, or relays it, is a **reader**. A relay reads the routes it passes through; its own refusals (§3), its own routes and its door path are its own contract, and seal refusals belong to the channel crate (§2.1). Readers adapt to both shapes, or ask the writer's lane to change them.
+   - A caller never defines another service's request body by itself. Its own struct for that body is a copy, checked against the writer's contract (§5 rule 3).
+   - This holds for callbacks too. bank-bot calling RPB `/internal/services/*` sends a body that RPB owns.
+   - It is how OpenAPI 3.1 works: an operation describes both its `requestBody` and its `responses` (`INTERNATIONAL_STANDARDS.md` S4).
+2. **A shape is cited by the writer's `file:line`**, the writer's contract (§5) or the writer's design doc. **Never by a ticket comment, a chat message or memory.** A ticket that describes another service's wire must link the writer's code. A reviewer who finds a shape cited from a comment marks it as a "must fix".
 3. **Changing a shape:**
-   - First, change the writer's fixture, in the writer's repo, in the same PR as the code.
+   - First, change the writer's contract (§5), in the writer's repo, in the same PR as the code.
    - Then tell every reader's lane controller, with the PR link.
    - Remove the old shape only after every reader has merged.
    
@@ -162,15 +173,25 @@ Rules:
 
 ---
 
-## 5. Contract fixtures: the test that would have caught §1.1
+## 5. One contract per wire: the test that would have caught §1.1 and §1.3
+
+Owner, 2026-12-06: *"เอกสารชุดเดียวกัน"* · *"ห้ามมี หลายชุดให้ วุ่นวาย"* · *"เดียว กลายเป็น หลาย มาตรฐาน เพราะ ถือเอกสารคนละชุด"* · *"ให้ ยึด เอกสาร ชุดเดียวกันในการทำงาน"*.
+Every wire has **one contract**, kept by its writer (§4). Every reader works from a copy of that one contract. Nobody keeps a second description of the same shape beside it.
 
 For every route another service calls:
 
-1. **The writer keeps one fixture file per answer case** in its repo, at `contracts/<route>/<case>.json` (e.g. `contracts/services-board-check/ok.json`, `.../login-running.json`). The file is the real body, with the HTTP status in `code`.
-2. **The writer has a test that runs the real handler and compares its output with each fixture.** If the handler changes shape, the writer's own CI goes red first.
-3. **Every reader keeps a copy of the writer's fixtures**, at `contracts/upstream/<writer-repo>/…`. The first line of each copy names the writer's commit it came from. The reader's fakes **load these files**; they are never hand-written JSON. A reader test that mocks a body by hand for another service's route fails review.
+1. **The writer keeps the contract in its repo, covering every request case and every answer case.**
+   - **HTTP, the target form:** one OpenAPI 3.1 document per service, generated from its handlers (`INTERNATIONAL_STANDARDS.md` S4), at `contracts/openapi/<service>.json`. Each operation carries its `requestBody` and `responses`, and each case is a named `examples` entry, e.g. `ok`, `login-running`, `bad-account`. An answer example is the real body, with the HTTP status in `code`.
+   - **HTTP, until that service's generator lands:** one fixture file per case, at `contracts/<route>/<case>.json` for answers and `contracts/<route>/request-<case>.json` for request bodies. A request case and the answer it gets share `<case>` (`request-ok.json` → `ok.json`). E.g. `contracts/services-board-check/ok.json`. Existing files named another way (e.g. bank-bot `registered-accounts/*_request.json`) are renamed when their lane converges (§7). The PR that publishes the service's OpenAPI document moves these files into it as `examples` and **deletes them in the same PR**. A service never has both.
+   - **MQTT:** fixture files, one set per wire, kept by the side that parses the request. Board ops (§2.2): ScreenLink, from `mqtt_proto`. The `ask` channel the Pi sends to bank-bot (`{v, ask, id, …}`, e.g. `get_phones`, parsed by bank-bot `parse_ask`): bank-bot, `contracts/mqtt_get_phones_{request,answer}.json`.
+2. **The writer has a test that runs the real handler on each request case and compares its output with the answer cases.** Where the document is generated, a second test regenerates it and compares it byte for byte with the committed file. If the handler changes either shape, the writer's own CI goes red first.
+3. **Every reader keeps a copy of the writer's contract**, at `contracts/upstream/<writer-repo>/…`. A `SOURCE` file beside the copies names the writer's repo and commit they came from; the copies themselves stay byte-identical to the writer's files.
+   - The reader's fakes **load the copy**; they are never hand-written JSON. A reader test that mocks a body by hand for another service's route fails review.
+   - A reader that **sends** a body has a test that builds each request the way its code really does and checks it against the writer's request case. If the reader renames a field, its own CI goes red first.
+   - A reader **never keeps its own fixture or document** for another service's route beside the copy. Its structs are code, tested against the copy; they are not a second contract.
 4. **A CI job in the reader compares its copies with the writer's `main`** (`gh api repos/108-Plaza/<writer>/contents/contracts/...`) and goes red on any difference. When the writer changes shape, every reader goes red the same day, not on the first live run.
-5. **Relays carry fixtures for both sides they touch**, and test that a writer fixture passes through byte-for-byte equal.
+5. **Relays carry copies for both sides they touch**, and test that a writer's case passes through byte-for-byte equal.
+6. **This file is the one standard.** Repo design docs, tickets, skills and the fleet rules point here and do not restate these rules in their own words. Where a summary is required (the fleet rule line, the public rules edition), it is changed in the same round as this file, so there is still only one meaning.
 
 jh-api already has the pattern for its own wire: `crates/error/src/wire_status_snapshot.txt` (pinned by the test `wire_json_and_status_match_the_pre_sort_snapshot` at `crates/error/src/lib.rs:2779`) and the `crates/contract_tests` crate. Follow it.
 
@@ -183,8 +204,10 @@ Owner: *"ใคร ดื้อจะให้ไปอยู่ นอกบ้
 | Breach | What happens |
 |---|---|
 | A PR adds or changes a wire shape outside §2, or rewrites an answer in a relay (§3), or cites a shape from a comment (§4.2) | Reviewer verdict **FAIL**. It cannot merge. There is no "PASS + follow-up" for this. **Exception:** a PR that follows one of §7's two transition paths is not a breach, as long as it names the path and step it is on and the ticket for the step that ends the old shape. On the first path it keeps an old field (e.g. a top-level `error` or `job`) beside the envelope; on the second it serves the old shape to readers that do not send `X-Envelope-Capable: 1`. |
-| A PR adds a route another service calls, with no writer fixture and no writer test (§5.1–5.2) | **FAIL**. |
-| A reader test fakes another service's body by hand instead of loading the fixture (§5.3) | **FAIL**. |
+| A PR adds a route another service calls, with no writer contract and no writer test (§5.1–5.2) | **FAIL**. |
+| A PR adds a second description of a shape: a reader's own fixture or document for another service's route, or fixture files kept beside a generated document (§5) | **FAIL**. |
+| A reader test fakes another service's body by hand instead of loading the copy of the writer's contract (§5.3) | **FAIL**. |
+| A PR changes a request body sent to another service's route without a test against that writer's contract (§4.1, §5.3) | **FAIL**. |
 | A PR adds a `data.reason` that is missing from the writer's reason registry (§2.3 rule 2) | **FAIL**. Tokens that existed before the PR are backfilled by the lane's §7 ticket, not by this rule. |
 | A queue worker's PR is FAILed for any row above | One strike under the queue's three-strike rule (skill `tq-worker` § Non-compliance): a warning, then the ticket goes back to `ready`, then removal from the queue and the owner notified. Every strike is recorded on the ticket. |
 | A session or lane keeps a non-standard shape after the change ticket for its repo (§7) was dispatched to it | The lane controller reports it on the lane's notice issue, and the owner is notified. |
@@ -195,7 +218,7 @@ A reviewer who PASSes a PR with a breach that §6 lists has made the same breach
 
 ## 7. Bringing existing services in line
 
-We are in development (fleet rules: no app is in production yet). Changing a wire shape is cheapest now, so existing routes are converged, not grandfathered. Each lane controller turns its row into tickets. The writer's fixture lands **before** any reader changes.
+We are in development (fleet rules: no app is in production yet). Changing a wire shape is cheapest now, so existing routes are converged, not grandfathered. Each lane controller turns its row into tickets. The writer's contract lands **before** any reader changes.
 
 **Order for a shape that installed apps already read** (note-fe comment on PR 30, issuecomment-7128039078). Installed Note 2 builds read RPB's top-level `error`; they break on the day it disappears.
 1. **The writer adds the new field and keeps the old one.** RPB sends `data.reason` and keeps `error` with the same token. This step is additive.
@@ -217,11 +240,12 @@ The header name is fixed fleet-wide, so a reader written once works against ever
 | Repo (lane) | Change |
 |---|---|
 | bank-bot (bank) | Every refusal carries `data.reason`. Today `login_already_running`, `user_or_account is required` and the like are in `message` only, with `data` absent: `board_unlock.rs` `reply`, `board_check.rs` `error_reply`. The init-setting `202 {code, job}` moves `job` into `data.job` (`board_init.rs:151`), first sent in both places, before RPB's reader moves. `/screenlink/program` answers the envelope for both the refusal (`{"error":…}`) and the success (today a bare `Preview`). Add `contracts/` fixtures for every route 168pay relays. (bank lane review, PR 30 issuecomment-7128042183.) |
-| 168pay (168pay) | Door refusals become the full envelope (`code` + `data.reason`; `message` kept). `AppError` (`api/src/error.rs`) moves from `{status, code:"STRING"}` to the envelope, with the old string as `data.reason`. Board routes fold into one pass-through relay: one allowlist table, one handler and one door function, mounted only on the table's paths, so an unknown path still answers 404 (168pay#256). Relay tests load bank-bot's fixtures. |
-| rust-project-backend (note) | Hand-built bodies (`books/routes.rs:577-582,662-667,829-834,1105,1157,1161`, `internal/callbacks.rs`) move to `ok!`/`err!`. `statement-json/update` (`internal/callbacks.rs`) answers `{"status":"ok","saved":[…],"already":[…],"rejected":[{uid,reason}]}` since rpb#1731, and bank-bot reads those three at the top level (bank-bot#1277). bank-bot deploys apart from RPB, so this one follows the three-step order above: RPB sends both `data.*` and the top-level fields, then bank-bot moves, then RPB drops the old fields. `MyError` answers `{code, message, data:{reason}}` instead of `{code, error}` / `{error}`. `bank_bot.rs` reads refusals with one function, `code` + `data.reason`. Init-setting reads `data.job`. Tests load 168pay and bank-bot fixtures. |
+| 168pay (168pay) | Door refusals become the full envelope (`code` + `data.reason`; `message` kept). `AppError` (`api/src/error.rs`) moves from `{status, code:"STRING"}` to the envelope, with the old string as `data.reason`. Board routes fold into one pass-through relay: one allowlist table, one handler and one door function, mounted only on the table's paths, so an unknown path still answers 404 (168pay#256). Relay tests load their copy of bank-bot's contract. |
+| rust-project-backend (note) | Hand-built bodies (`books/routes.rs:577-582,662-667,829-834,1105,1157,1161`, `internal/callbacks.rs`) move to `ok!`/`err!`. `statement-json/update` (`internal/callbacks.rs`) answers `{"status":"ok","saved":[…],"already":[…],"rejected":[{uid,reason}]}` since rpb#1731, and bank-bot reads those three at the top level (bank-bot#1277). bank-bot deploys apart from RPB, so this one follows the three-step order above: RPB sends both `data.*` and the top-level fields, then bank-bot moves, then RPB drops the old fields. `MyError` answers `{code, message, data:{reason}}` instead of `{code, error}` / `{error}`. `bank_bot.rs` reads refusals with one function, `code` + `data.reason`. Init-setting reads `data.job`. Tests load copies of 168pay's and bank-bot's contracts. |
 | aes_channel users (RPB, bank-bot, 168pay) | §2.1, additive. |
-| ScreenLink + bank-bot (board wire) | §2.2: two-way MQTT fixtures. ScreenLink publishes reply fixtures from `mqtt_proto`, and bank-bot publishes request fixtures; each side's tests load the other's. |
-| note-front-end-main (note-fe) | After RPB's fixtures land: one reader in the Dio client (`responder.dart`, `dio_error_util.dart`) branches on `code` + `data.reason` for every route, and reads `data.reason ?? error` until RPB drops `error` (§7 step 3). Remove the per-store fallbacks (`error ?? code`, bare-or-`data`), and show RPB's `data.reason` on a 500 instead of `authentication_error`. |
+| ScreenLink + bank-bot (board wire) | §2.2: ScreenLink publishes request and reply fixtures from `mqtt_proto`. bank-bot copies them, checks the requests it builds against them, and turns its own `docs/design/fixtures/board-program.json` into a copy. |
+| rust-project-backend + bank-bot (callbacks, §1.3) | RPB's contract (§5 rule 1: its OpenAPI document once generated, request and answer fixtures until then) covers every `/internal/services/*` route bank-bot calls: `book/statement-json/update` (`internal/callbacks.rs:155`), `bank/login/update` (`:106`), `bank/transfer/update` (`:60`) and `bank/job-progress` (`internal/pull_progress.rs`, PR 2104). bank-bot copies it under `contracts/upstream/rust-project-backend/`, tests every body it sends against it, and deletes its own callback fixtures (`contracts/statement_callback_*.json`, and `contracts/job-progress/` once bank-bot#1476 adds it) in the same PR, so one copy is left. 168pay relays these routes and loads the same copy (§5.5). |
+| note-front-end-main (note-fe) | After RPB's contract lands: one reader in the Dio client (`responder.dart`, `dio_error_util.dart`) branches on `code` + `data.reason` for every route, and reads `data.reason ?? error` until RPB drops `error` (§7 step 3). Remove the per-store fallbacks (`error ?? code`, bare-or-`data`), and show RPB's `data.reason` on a 500 instead of `authentication_error`. |
 | jh-api, pos108-*, other lanes | Client-facing APIs move to the envelope one lane at a time, the lane moving its server and its apps together by either §7 path (§8 O1 = B; jh-api uses path 2, jh-api PR 2270; jh-api's D4 is reversed, and the jh-api lane updates `docs/design/architecture-standard.md` §6). Service-to-service calls they make (e.g. to Payment-Platform, identity) follow §2–§5 now. |
 
 ---
@@ -237,6 +261,10 @@ Owner, 2026-11-25 ~07:35 ICT, in session claude/b5503320, verbatim: *"O1 เอ�
   - **Scope:** this covers the envelope (§2 rules 0–5). Field casing stays as §2 rule 6 says: snake_case for service-to-service, and a client-facing API keeps the casing its apps already read.
 - **S1 = A** (owner, 2026-11-25 ~09:19 ICT, in session claude/b5503320, verbatim: *"S1 เอา A"*; first approved with S1–S7 as recommended in `INTERNATIONAL_STANDARDS.md` §3). Keep the envelope and map it onto RFC 9457 (§2.3).
   - **Why A:** RFC 9457 defines error bodies only. Option B (`application/problem+json` for errors) would leave success on the envelope and errors on another shape, two shapes where O1 says one. The mapping gives the international standard's meaning without a second shape.
+- **O3: the route's server owns the request body too** (owner, 2026-12-06, in session claude/6d320509: *"เอกสาร api"* · *"ปรับปรุงให้ถูกต้อง"* · *"เพราะ มันคือ ต้นเหตุปัญหา"* · *"เอาทาง A"* · *"ปรับ ให้ เอกสารตรงก่อน"* · *"ค่อย แก้โค้ดตาม"* · *"ทุกคน ยึดกฏเดียวกัน"*).
+  - **Order:** this document first, then each lane's code by its §7 row. Every lane follows the same rule.
+  - **What changed:** §4 rule 1, §5 (one contract per wire), §2.2, and the §6, §7 and §9 rows.
+  - **Why A:** the §1.3 failure happened because nobody owned the request body. The other option, B (the sender owns the request body and publishes it as OpenAPI `webhooks`), would describe one route in two documents: the server's operation and the sender's webhook. That breaks "one way per job" and S4 (generated from the handler). Under A, a route has one document, and RPB's many callers (bank-bot, 168pay, the line bot) all read the same one.
 - **O2 = yes.** The fleet rules (`claude-global-rules`, `CLAUDE.md` § 🔌) carry a rule line pointing here, so every reviewer applies §6 without opening this file.
 
 ---
@@ -245,8 +273,10 @@ Owner, 2026-11-25 ~07:35 ICT, in session claude/b5503320, verbatim: *"O1 เอ�
 
 - [ ] Answers are `{code, message, data}`, `code` equals the HTTP status, failures carry `data.reason`.
 - [ ] Every `data.reason` this PR adds is in the writer's reason registry under `contracts/` (§2.3).
-- [ ] Every shape this PR reads from another service is cited by that writer's `file:line` or fixture.
+- [ ] Every shape this PR reads from another service is cited by that writer's `file:line` or contract.
+- [ ] Every request body this PR sends to another service is tested against that writer's contract (§5.3).
 - [ ] A relay passes answers through unchanged.
-- [ ] New or changed routes have writer fixtures and a writer test.
-- [ ] Reader fakes load the writer's fixtures.
+- [ ] New or changed routes are in the writer's one contract, requests and answers, with a writer test (§5.1–5.2).
+- [ ] No second description of a shape: no reader-owned fixture or document for another service's route, no fixture files beside a generated document (§5).
+- [ ] Reader fakes load the copy of the writer's contract (§5.3).
 - [ ] Every reader lane was told about a changed shape, with the PR link.

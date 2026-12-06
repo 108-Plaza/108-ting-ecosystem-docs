@@ -34,7 +34,7 @@ Status:
 | Language | **BCP 47** (RFC 5646) tags, `Accept-Language` | apps send `Accept-Language`; `th`, `en`, `vi` | Adopted | — |
 | Request correlation | **W3C Trace Context** (`traceparent`, `tracestate`) | `x-request-id` (log108 LOG-1) | Partial | Decision **S2** |
 | Logs | **OpenTelemetry** Logs Data Model and Semantic Conventions | `108-logging` README: `ts`, `level`, `service`, `request_id`, `target`, `message` | Partial | No error fields yet (status, reason, route). Decision **S3** |
-| API description | **OpenAPI 3.1** | writer fixtures in `contracts/` (`API_CONNECTION_STANDARD.md` §5); jh-api ships ts-rs types, and `jh-client` builds a spec from a hand-written controller | Gap | Decision **S4** |
+| API description | **OpenAPI 3.1** | writer contract (request and answer fixtures) in `contracts/` (`API_CONNECTION_STANDARD.md` §5); jh-api ships ts-rs types, and `jh-client` builds a spec from a hand-written controller | Gap | Decision **S4** |
 | Idempotent retries | IETF draft *The Idempotency-Key HTTP Header Field* | jh-api `IdempotencyMiddleware` reads `Idempotency-Key` | Adopted (draft) | Its duplicate answer must become an enveloped `409`/`422` with `data.reason`; today it is an empty 422 |
 | Authentication | **OAuth 2.0** (RFC 6749) / OAuth 2.1 draft, **OpenID Connect Core 1.0**, **JWT** (RFC 7519), EdDSA (RFC 8037) | identity issues EdDSA JWTs with `iss` and per-service `aud` | Adopted | — |
 | Versioning | **SemVer 2.0.0** | `VERSIONING_STANDARD.md` (`1.MINOR.PATCH`) | Adopted | — |
@@ -119,9 +119,9 @@ The server writes exactly one log line per non-2xx answer, at the single place t
 Nothing sensitive goes into that line (log108 redaction).
 
 **S4 — contracts: OpenAPI 3.1, generated from the writer's code.**
-- Each HTTP service publishes an OpenAPI 3.1 document generated from its handlers (Rust: `utoipa`).
-- The `contracts/` fixtures validate against it.
-- Clients generate their types from it instead of copying them by hand.
+- Each HTTP service publishes an OpenAPI 3.1 document generated from its handlers (Rust: `utoipa`), covering request bodies and answers. The service that serves a route owns both (`API_CONNECTION_STANDARD.md` §4, decision O3).
+- It is the service's one contract: its cases are `examples` inside it, and its old fixture files move in and are deleted in the same PR. The rules are in `API_CONNECTION_STANDARD.md` §5 only.
+- Readers work from a copy of it and test their own types against it (`API_CONNECTION_STANDARD.md` §5 rule 3); generating those types from it is preferred where a generator exists.
 - Measured 2026-11-25: jh-client exists in 3 diverging copies (`heros/jh-client`, and vendored copies in `108heros-web` and `108jobs-web`).
 
 **S5 — security baseline: OWASP ASVS 5.0 level 2, plus the API Security Top 10 (2023), in every review checklist.**
