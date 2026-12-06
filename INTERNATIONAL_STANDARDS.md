@@ -119,8 +119,8 @@ The server writes exactly one log line per non-2xx answer, at the single place t
 Nothing sensitive goes into that line (log108 redaction).
 
 **S4 — contracts: OpenAPI 3.1, generated from the writer's code.**
-- Each HTTP service publishes an OpenAPI 3.1 document generated from its handlers (Rust: `utoipa`).
-- The `contracts/` fixtures validate against it.
+- Each HTTP service publishes an OpenAPI 3.1 document generated from its handlers (Rust: `utoipa`), covering request bodies and answers. The service that serves a route owns both (`API_CONNECTION_STANDARD.md` §4, decision O3).
+- It is the service's one contract: its cases are `examples` inside it, and its old fixture files move in and are deleted in the same PR. The rules are in `API_CONNECTION_STANDARD.md` §5 only.
 - Clients generate their types from it instead of copying them by hand.
 - Measured 2026-11-25: jh-client exists in 3 diverging copies (`heros/jh-client`, and vendored copies in `108heros-web` and `108jobs-web`).
 
